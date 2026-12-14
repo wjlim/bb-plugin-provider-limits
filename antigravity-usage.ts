@@ -230,7 +230,7 @@ export function normalizeQuotaWindows(
 
   const orderWeight = (w: HostQuotaWindow): number => {
     const modelScore =
-      w.model === "Gemini" ? 0 : w.model === "Claude & GPT" ? 10 : 20;
+      w.model === "Gemini" ? 0 : w.model === "Claude/GPT" ? 10 : 20;
     const kindScore =
       w.kind === "five-hour"
         ? 0

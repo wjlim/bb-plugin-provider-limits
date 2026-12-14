@@ -9,15 +9,29 @@ import {
   resolveAccountEmail,
 } from "../antigravity-usage.ts";
 import {
+  applyRailOrder,
   buildAccountToggleKey,
   buildWindowKey,
   DEFAULT_PREFERENCES,
+  describeSvgArc,
   filterVisibleObservations,
   normalizeExternalWindows,
   reconcileAntigravityObservations,
+  reorderIds,
+  selectJuniorQuotaWindow,
   selectObservationsForScope,
+  selectRailRingSpec,
   type AccountObservation,
 } from "../limits-model.ts";
+import {
+  computeCpuPercentFromTicks,
+  computeDiskMetricFromStatfs,
+  parseLoadAvg1m,
+  parseProcMeminfo,
+  parseProcStatCpu,
+  readLinuxSystemMetrics,
+  resetCpuSampleCacheForTest,
+} from "../system-metrics.ts";
 
 function makeJwtWithEmail(email: string): string {
   const header = Buffer.from(JSON.stringify({ alg: "RS256" })).toString("base64url");
@@ -493,4 +507,185 @@ test("reconcileAntigravityObservations falls back to acp-antigravity per host wh
   assert.ok(srvAcc);
   assert.equal(srvAcc.observation.sourcePluginId, "provider-acp");
   assert.equal(srvAcc.visibleWindows[0]?.key, "Antigravity::weekly:gemini");
+});
+
+test("selectJuniorQuotaWindow prioritizes primary Gemini pool and 5h over daily", () => {
+  const windows = normalizeExternalWindows("Antigravity", [
+    { kind: "weekly", id: "7d-g", label: "7d · Gemini", usedPercent: 6, model: "Gemini" },
+    { kind: "five-hour", id: "5h-g", label: "5h · Gemini", usedPercent: 12, model: "Gemini" },
+    { kind: "five-hour", id: "5h-c", label: "5h · Claude/GPT", usedPercent: 45, model: "Claude/GPT" },
+  ]);
+  const junior = selectJuniorQuotaWindow(windows, "Antigravity");
+  assert.ok(junior);
+  assert.equal(junior.kind, "five-hour");
+  assert.equal(junior.model, "Gemini");
+  assert.equal(junior.usedPercent, 12);
+
+  const mixedShort = normalizeExternalWindows("Codex", [
+    { kind: "daily", id: "1d", label: "1d", usedPercent: 80 },
+    { kind: "five-hour", id: "5h", label: "5h", usedPercent: 15 },
+    { kind: "weekly", id: "7d", label: "7d", usedPercent: 40 },
+  ]);
+  assert.equal(selectJuniorQuotaWindow(mixedShort, "Codex")?.kind, "five-hour");
+
+  const weeklyOnly = normalizeExternalWindows("Antigravity", [
+    { kind: "weekly", id: "7d-g", label: "7d · Gemini", usedPercent: 33, model: "Gemini" },
+  ]);
+  assert.equal(selectJuniorQuotaWindow(weeklyOnly, "Antigravity")?.kind, "weekly");
+  assert.equal(selectJuniorQuotaWindow([]), null);
+});
+
+test("Linux system metrics parsers and readLinuxSystemMetrics handle /proc, statfs, and non-Linux hosts", async () => {
+  const cpuBefore = parseProcStatCpu("cpu  1000 0 200 8800 0 0 0 0 0 0\ncpu0 500 0 100 4400 0 0 0 0 0 0\n");
+  const cpuAfter = parseProcStatCpu("cpu  1200 0 300 9500 0 0 0 0 0 0\n");
+  assert.ok(cpuBefore && cpuAfter);
+  assert.equal(computeCpuPercentFromTicks(cpuBefore, cpuAfter), 30);
+
+  const { ram, swap } = parseProcMeminfo(
+    "MemTotal:       8000000 kB\nMemFree:         500000 kB\nMemAvailable:   3200000 kB\nSwapTotal:      2000000 kB\nSwapFree:       1500000 kB\n",
+  );
+  assert.equal(ram?.usedPercent, 60);
+  assert.equal(swap?.usedPercent, 25);
+  assert.equal(parseLoadAvg1m("0.42 0.35 0.28 1/123 456"), 0.42);
+
+  const disk = computeDiskMetricFromStatfs("/", {
+    bsize: 4096,
+    blocks: 1000,
+    bfree: 600,
+    bavail: 550,
+  });
+  assert.equal(disk?.usedPercent, 42);
+
+  const winResult = await readLinuxSystemMetrics({
+    platform: "win32",
+    hostname: "Beast",
+  });
+  assert.equal(winResult.status, "unsupported");
+
+  resetCpuSampleCacheForTest();
+  let statCalls = 0;
+  const linuxResult = await readLinuxSystemMetrics({
+    platform: "linux",
+    hostname: "vmi2771771",
+    now: () => 1_797_271_429_000,
+    sleep: async () => {},
+    readProcFile: async (path) => {
+      if (path === "/proc/stat") {
+        statCalls += 1;
+        return statCalls === 1
+          ? "cpu  1000 0 200 8800 0 0 0 0 0 0\n"
+          : "cpu  1250 0 250 9500 0 0 0 0 0 0\n";
+      }
+      if (path === "/proc/meminfo") {
+        return "MemTotal: 8000000 kB\nMemAvailable: 4000000 kB\nSwapTotal: 2000000 kB\nSwapFree: 1000000 kB\n";
+      }
+      if (path === "/proc/loadavg") {
+        return "1.15 0.90 0.80 2/200 999\n";
+      }
+      throw new Error(`unexpected path ${path}`);
+    },
+    readStatFs: async () => ({
+      bsize: 4096,
+      blocks: 1000,
+      bfree: 400,
+      bavail: 400,
+    }),
+  });
+
+  assert.equal(linuxResult.status, "ok");
+  if (linuxResult.status !== "ok") throw new Error("expected ok");
+  assert.equal(linuxResult.cpuPercent, 30);
+  assert.equal(linuxResult.ram.usedPercent, 50);
+  assert.equal(linuxResult.swap?.usedPercent, 50);
+  assert.equal(linuxResult.disk?.usedPercent, 60);
+  assert.equal(linuxResult.loadAvg1m, 1.15);
+});
+
+test("selectRailRingSpec tracks Gemini on Antigravity Ultra (ignoring 3P Claude/GPT) and computes arc geometry", () => {
+  const ultraWindows = normalizeExternalWindows("Antigravity", [
+    { kind: "five-hour", id: "5h-g", label: "5h · Gemini", usedPercent: 4, model: "Gemini" },
+    { kind: "weekly", id: "7d-g", label: "7d · Gemini", usedPercent: 6, model: "Gemini" },
+    { kind: "five-hour", id: "5h-c", label: "5h · Claude/GPT", usedPercent: 0, model: "Claude/GPT" },
+    { kind: "weekly", id: "7d-c", label: "7d · Claude/GPT", usedPercent: 75, model: "Claude/GPT" },
+  ]);
+  const splitSpec = selectRailRingSpec(ultraWindows, "Antigravity");
+  assert.ok(splitSpec);
+  assert.equal(splitSpec.mode, "split");
+  if (splitSpec.mode !== "split") throw new Error("expected split");
+  assert.equal(splitSpec.left.kind, "five-hour");
+  assert.equal(splitSpec.left.model, "Gemini");
+  assert.equal(splitSpec.left.usedPercent, 4);
+  assert.equal(splitSpec.right.kind, "weekly");
+  assert.equal(splitSpec.right.model, "Gemini");
+  assert.equal(splitSpec.right.usedPercent, 6);
+
+  // Fallback when user explicitly hides all Gemini windows in Settings.
+  const only3p = ultraWindows.filter((w) => w.model !== "Gemini");
+  const fallbackSpec = selectRailRingSpec(only3p, "Antigravity");
+  assert.ok(fallbackSpec);
+  assert.equal(fallbackSpec.mode, "split");
+  if (fallbackSpec.mode !== "split") throw new Error("expected split fallback");
+  assert.equal(fallbackSpec.right.model, "Claude/GPT");
+  assert.equal(fallbackSpec.right.usedPercent, 75);
+
+  const weeklyOnly = normalizeExternalWindows("Codex", [
+    { kind: "weekly", id: "7d", label: "7d", usedPercent: 50 },
+  ]);
+  const singleSpec = selectRailRingSpec(weeklyOnly, "Codex");
+  assert.ok(singleSpec);
+  assert.equal(singleSpec.mode, "single");
+  if (singleSpec.mode !== "single") throw new Error("expected single");
+  assert.equal(singleSpec.window.usedPercent, 50);
+
+  // Single-mode 50% sweeps counter-clockwise from bottom (14, 25.4) up the right side to top (14, 2.6).
+  assert.equal(
+    describeSvgArc(14, 14, 11.4, 90, -90, 0),
+    "M 14 25.4 A 11.4 11.4 0 0 0 14 2.6",
+  );
+  // Single-mode 75% sweeps > 180deg (largeArc = 1) to left center (2.6, 14).
+  assert.equal(
+    describeSvgArc(14, 14, 11.4, 90, -180, 0),
+    "M 14 25.4 A 11.4 11.4 0 1 0 2.6 14",
+  );
+  // Split left 50% sweeps clockwise from bottom-left (100deg) to 9 o'clock (2.6, 14).
+  assert.ok(describeSvgArc(14, 14, 11.4, 100, 180, 1).endsWith(" 0 1 2.6 14"));
+  // Split right 50% sweeps counter-clockwise from bottom-right (80deg) to 3 o'clock (25.4, 14).
+  assert.ok(describeSvgArc(14, 14, 11.4, 80, 0, 0).endsWith(" 0 0 25.4 14"));
+});
+
+test("applyRailOrder and reorderIds persist custom rail ordering and append new entries cleanly", () => {
+  const entries = [
+    { id: "server:srv1" },
+    { id: "ring:codex" },
+    { id: "ring:ag-beast" },
+    { id: "ring:ag-srv1" },
+  ];
+  assert.deepEqual(
+    applyRailOrder(entries, []).map((e) => e.id),
+    ["server:srv1", "ring:codex", "ring:ag-beast", "ring:ag-srv1"],
+  );
+
+  const reordered = reorderIds(
+    entries.map((e) => e.id),
+    "server:srv1",
+    "ring:ag-beast",
+  );
+  assert.deepEqual(reordered, [
+    "ring:codex",
+    "ring:ag-beast",
+    "server:srv1",
+    "ring:ag-srv1",
+  ]);
+
+  const withNewEntry = [...entries, { id: "ring:new-provider" }];
+  assert.deepEqual(
+    applyRailOrder(withNewEntry, reordered).map((e) => e.id),
+    [
+      "ring:codex",
+      "ring:ag-beast",
+      "server:srv1",
+      "ring:ag-srv1",
+      "ring:new-provider",
+    ],
+  );
 });

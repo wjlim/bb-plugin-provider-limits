@@ -1,9 +1,9 @@
 {
   "name": "bb-plugin-provider-limits",
-  "version": "0.1.3",
+  "version": "0.2.0",
   "license": "MIT",
   "type": "module",
-  "description": "Monitor subscription quotas across all AI providers and connected BB machines.",
+  "description": "Monitor AI subscription quotas across connected BB machines with left-rail rings and Linux server load.",
   "keywords": [
     "bb-plugin",
     "quotas",
@@ -11,7 +11,8 @@
     "antigravity",
     "codex",
     "opencode",
-    "multi-machine"
+    "multi-machine",
+    "linux-metrics"
   ],
   "engines": {
     "bb": ">=0.50",
@@ -23,7 +24,7 @@
   },
   "bb": {
     "name": "Provider Limits",
-    "description": "Monitor subscription quotas across all AI providers and connected machines in one customizable sidebar card. Aggregates accounts across every online BB machine or filters down to one host on demand. Reads Antigravity 5h and 7d Gemini and Claude/GPT quota windows alongside Codex, OpenCode, and other usage plugins. Lets you toggle individual providers, accounts, and quota rows from Settings.",
+    "description": "Monitor AI subscription quotas across all connected BB machines in a machine-grouped sidebar card, left-rail split quota rings, and Linux server load indicators (CPU, RAM, Swap, Disk). Reads Antigravity 5h/7d Gemini and Claude/GPT windows alongside Codex, OpenCode, and other usage plugins, with full toggle controls in Settings.",
     "branding": {
       "icon": "./assets/provider-limits.svg"
     },

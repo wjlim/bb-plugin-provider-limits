@@ -1,10 +1,19 @@
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
 import {
   defineRpcContract,
   PLUGIN_CLI_OUTPUT_MAX_BYTES,
   type BbPluginApi,
 } from "@get-bb/plugin-sdk";
 import { z } from "zod";
-import { usageHostContract, type HostUsageState } from "./contract.js";
+import {
+  diskMetricSchema,
+  memoryMetricSchema,
+  usageHostContract,
+  type HostSystemMetrics,
+  type HostUsageState,
+} from "./contract.js";
 import {
   accountObservationSchema,
   ANTIGRAVITY_CANONICAL_PROVIDER_ID,
@@ -26,6 +35,8 @@ const GET_RESOURCE = "provider-usage.v1.getResource";
 const PREFS_KV_KEY = "preferences";
 const LIMITS_CHANGED = "limits-changed";
 const CACHE_TTL_MS = 60_000;
+const SYSTEM_METRICS_TTL_MS = 10_000;
+const NON_LINUX_HOST_TTL_MS = 10 * 60_000;
 const HOST_CALL_TIMEOUT_MS = 20_000;
 const EXTERNAL_RPC_TIMEOUT_MS = 20_000;
 
@@ -159,6 +170,7 @@ const machineSummarySchema = z.object({
   id: z.string(),
   name: z.string(),
   status: z.string(),
+  isLocal: z.boolean().default(false),
 });
 
 const visibleAccountSchema = z.object({
@@ -176,6 +188,22 @@ const visibleProviderSchema = z.object({
   accounts: z.array(visibleAccountSchema),
 });
 
+const serverMetricsSummarySchema = z.object({
+  hostId: z.string(),
+  hostName: z.string(),
+  platform: z.string(),
+  status: z.enum(["ok", "error"]),
+  cpuPercent: z.number().nullable(),
+  loadAvg1m: z.number().nullable(),
+  ram: memoryMetricSchema.nullable(),
+  swap: memoryMetricSchema.nullable(),
+  disk: diskMetricSchema.nullable(),
+  errorMessage: z.string().nullable(),
+  observedAt: z.number().int().nonnegative(),
+});
+
+export type ServerMetricsSummary = z.infer<typeof serverMetricsSummarySchema>;
+
 export const rpcContract = defineRpcContract({
   limits_snapshot: {
     input: z.object({
@@ -187,13 +215,31 @@ export const rpcContract = defineRpcContract({
       preferences: preferencesSchema,
       allObservations: z.array(accountObservationSchema),
       visibleProviders: z.array(visibleProviderSchema),
+      servers: z.array(serverMetricsSummarySchema),
+    }),
+  },
+  limits_machineMetrics: {
+    input: z.object({
+      force: z.boolean().default(false),
+    }),
+    output: z.object({
+      machines: z.array(machineSummarySchema),
+      preferences: preferencesSchema,
+      servers: z.array(serverMetricsSummarySchema),
     }),
   },
   limits_updatePreferences: {
     input: z.object({
       showAllMachines: z.boolean().optional(),
+      groupByMachine: z.boolean().optional(),
       includeMachineName: z.boolean().optional(),
       hideUnavailable: z.boolean().optional(),
+      showRailRings: z.boolean().optional(),
+      showRailServerLoad: z.boolean().optional(),
+      showRailServerDot: z.boolean().optional(),
+      showCardServerLoad: z.boolean().optional(),
+      railOrder: z.array(z.string()).optional(),
+      railBottomOffset: z.number().min(0).max(2000).optional(),
       hiddenProviders: z.array(z.string()).optional(),
       hiddenWindows: z.array(z.string()).optional(),
       hiddenAccounts: z.array(z.string()).optional(),
@@ -202,6 +248,45 @@ export const rpcContract = defineRpcContract({
   },
 });
 
+function readLocalHostId(): string | null {
+  const dataDir =
+    process.env.BB_DATA_DIR?.trim() || path.join(os.homedir(), ".bb");
+  try {
+    const value = fs.readFileSync(path.join(dataDir, "host-id"), "utf8").trim();
+    return value || null;
+  } catch {
+    return null;
+  }
+}
+
+interface MachineInfo {
+  id: string;
+  name: string;
+  status: string;
+  isLocal: boolean;
+}
+
+function sortMachinesLocalFirst(
+  hosts: readonly { id: string; name: string; status: string }[],
+  localHostId: string | null,
+  localHostname: string,
+): MachineInfo[] {
+  const lowerLocalName = localHostname.trim().toLowerCase();
+  return hosts
+    .map((h) => ({
+      id: h.id,
+      name: h.name,
+      status: h.status,
+      isLocal:
+        (localHostId !== null && h.id === localHostId) ||
+        (lowerLocalName.length > 0 && h.name.trim().toLowerCase() === lowerLocalName),
+    }))
+    .sort((a, b) => {
+      if (a.isLocal !== b.isLocal) return a.isLocal ? -1 : 1;
+      return a.name.localeCompare(b.name, undefined, { sensitivity: "base" });
+    });
+}
+
 interface CachedAntigravity {
   state: HostUsageState;
   observedAt: number;
@@ -209,6 +294,11 @@ interface CachedAntigravity {
 
 interface CachedExternal {
   observation: AccountObservation;
+  loadedAt: number;
+}
+
+interface CachedSystemMetrics {
+  metrics: HostSystemMetrics;
   loadedAt: number;
 }
 
@@ -240,78 +330,157 @@ async function runBatched<T, R>(
 }
 
 export default async function plugin(bb: BbPluginApi) {
-  const settings = bb.settings.define({
-    showAllMachines: {
-      type: "boolean",
-      label: "Show accounts from all connected machines",
-      default: true,
-    },
-    hideUnavailable: {
-      type: "boolean",
-      label: "Hide unavailable or unsubscribed providers",
-      default: true,
-    },
-    includeMachineName: {
-      type: "boolean",
-      label: "Include machine name in account label",
-      default: true,
-    },
-  });
+  const localHostId = readLocalHostId();
+  const localHostname = os.hostname();
 
   const usageHost = bb.hosts.experimental_client({ contract: usageHostContract });
   const antigravityCache = new Map<string, CachedAntigravity>();
   const antigravityInflight = new Map<string, Promise<CachedAntigravity>>();
   const externalCache = new Map<string, CachedExternal>();
   const externalInflight = new Map<string, Promise<AccountObservation | null>>();
+  const systemMetricsCache = new Map<string, CachedSystemMetrics>();
+  const systemMetricsInflight = new Map<string, Promise<CachedSystemMetrics>>();
 
   async function readPreferences(): Promise<LimitsPreferences> {
-    const [stored, scalar] = await Promise.all([
-      bb.storage.kv.get<unknown>(PREFS_KV_KEY),
-      settings.get(),
-    ]);
+    const stored = await bb.storage.kv.get<unknown>(PREFS_KV_KEY);
     const parsed = preferencesSchema.safeParse(stored);
     if (parsed.success) {
-      return parsed.data;
+      const rawObj =
+        stored && typeof stored === "object"
+          ? (stored as Record<string, unknown>)
+          : null;
+      const legacyServerToggle =
+        rawObj && typeof rawObj.showServerMetrics === "boolean"
+          ? rawObj.showServerMetrics
+          : undefined;
+      return {
+        ...parsed.data,
+        showRailServerLoad:
+          rawObj && "showRailServerLoad" in rawObj
+            ? parsed.data.showRailServerLoad
+            : (legacyServerToggle ?? parsed.data.showRailServerLoad),
+        showCardServerLoad:
+          rawObj && "showCardServerLoad" in rawObj
+            ? parsed.data.showCardServerLoad
+            : (legacyServerToggle ?? parsed.data.showCardServerLoad),
+      };
     }
-    return {
-      ...DEFAULT_PREFERENCES,
-      showAllMachines: scalar.showAllMachines,
-      hideUnavailable: scalar.hideUnavailable,
-      includeMachineName: scalar.includeMachineName,
-    };
+    return { ...DEFAULT_PREFERENCES };
   }
 
   async function writePreferences(
     patch: Partial<LimitsPreferences>,
   ): Promise<LimitsPreferences> {
     const current = await readPreferences();
-    const next = preferencesSchema.parse({ ...current, ...patch });
+    const { showServerMetrics: _legacy, ...cleanCurrent } = current;
+    const next = preferencesSchema.parse({ ...cleanCurrent, ...patch });
     await bb.storage.kv.set(PREFS_KV_KEY, next);
-    await settings.experimental_set({
-      showAllMachines: next.showAllMachines,
-      hideUnavailable: next.hideUnavailable,
-      includeMachineName: next.includeMachineName,
-    });
     bb.realtime.publish(LIMITS_CHANGED, { updatedAt: Date.now() });
     return next;
   }
 
-  // Keep KV preferences synced if user changes scalar settings via CLI or settings API.
-  let syncingFromWrite = false;
-  settings.onChange((next) => {
-    if (syncingFromWrite) return;
-    void (async () => {
-      const current = await readPreferences();
-      const merged = preferencesSchema.parse({
-        ...current,
-        showAllMachines: next.showAllMachines,
-        hideUnavailable: next.hideUnavailable,
-        includeMachineName: next.includeMachineName,
-      });
-      await bb.storage.kv.set(PREFS_KV_KEY, merged);
-      bb.realtime.publish(LIMITS_CHANGED, { updatedAt: Date.now() });
-    })();
-  });
+  async function readSystemMetricsForHost(
+    hostId: string,
+    refresh: boolean,
+  ): Promise<CachedSystemMetrics> {
+    const existing = systemMetricsCache.get(hostId);
+    if (!refresh && existing) {
+      const ttl =
+        existing.metrics.status === "unsupported"
+          ? NON_LINUX_HOST_TTL_MS
+          : SYSTEM_METRICS_TTL_MS;
+      if (Date.now() - existing.loadedAt < ttl) {
+        return existing;
+      }
+    }
+
+    const active = systemMetricsInflight.get(hostId);
+    if (active) return active;
+
+    const promise = (async (): Promise<CachedSystemMetrics> => {
+      try {
+        const metrics = await usageHost.call(
+          "system.readMetrics",
+          {},
+          { hostId, timeoutMs: HOST_CALL_TIMEOUT_MS },
+        );
+        const entry: CachedSystemMetrics = { metrics, loadedAt: Date.now() };
+        if (metrics.status !== "error" || !existing) {
+          systemMetricsCache.set(hostId, entry);
+        }
+        return entry;
+      } catch (cause) {
+        if (existing && !refresh) return existing;
+        return {
+          metrics: {
+            status: "error",
+            platform: existing?.metrics.platform ?? "unknown",
+            hostname: hostId,
+            message:
+              cause instanceof Error
+                ? cause.message
+                : "Could not read Linux system metrics.",
+            observedAt: Date.now(),
+          },
+          loadedAt: Date.now(),
+        };
+      }
+    })().finally(() => {
+      if (systemMetricsInflight.get(hostId) === promise) {
+        systemMetricsInflight.delete(hostId);
+      }
+    });
+
+    systemMetricsInflight.set(hostId, promise);
+    return promise;
+  }
+
+  async function collectLinuxServerMetrics(
+    connectedHosts: readonly { id: string; name: string; status: string }[],
+    force: boolean,
+  ): Promise<ServerMetricsSummary[]> {
+    const entries = await runBatched(connectedHosts, 4, async (host) => {
+      const cached = await readSystemMetricsForHost(host.id, force);
+      return { host, metrics: cached.metrics };
+    });
+
+    const servers: ServerMetricsSummary[] = [];
+    for (const { host, metrics } of entries) {
+      if (metrics.status === "unsupported" || metrics.platform !== "linux") {
+        continue;
+      }
+      if (metrics.status === "ok") {
+        servers.push({
+          hostId: host.id,
+          hostName: host.name,
+          platform: metrics.platform,
+          status: "ok",
+          cpuPercent: metrics.cpuPercent,
+          loadAvg1m: metrics.loadAvg1m,
+          ram: metrics.ram,
+          swap: metrics.swap,
+          disk: metrics.disk,
+          errorMessage: null,
+          observedAt: metrics.observedAt,
+        });
+      } else {
+        servers.push({
+          hostId: host.id,
+          hostName: host.name,
+          platform: metrics.platform,
+          status: "error",
+          cpuPercent: null,
+          loadAvg1m: null,
+          ram: null,
+          swap: null,
+          disk: null,
+          errorMessage: metrics.message,
+          observedAt: metrics.observedAt,
+        });
+      }
+    }
+    return servers;
+  }
 
   const markCacheStale = () => {
     for (const [k, v] of antigravityCache.entries()) {
@@ -379,7 +548,7 @@ export default async function plugin(bb: BbPluginApi) {
   }
 
   async function collectAllObservations(force: boolean): Promise<{
-    machines: Array<{ id: string; name: string; status: string }>;
+    machines: MachineInfo[];
     observations: AccountObservation[];
   }> {
     const [allHosts, allProviders, discoveredSources] = await Promise.all([
@@ -390,7 +559,12 @@ export default async function plugin(bb: BbPluginApi) {
         .catch(() => []),
     ]);
 
-    const connectedHosts = allHosts.filter((h) => h.status === "connected");
+    const sortedMachines = sortMachinesLocalFirst(
+      allHosts.filter((h) => h.status === "connected"),
+      localHostId,
+      localHostname,
+    );
+    const connectedHosts = sortedMachines;
     const connectedHostIds = new Set(connectedHosts.map((h) => h.id));
     const providerCatalog = new Map(allProviders.map((p) => [p.id, p]));
     const externalSources = discoveredSources.filter(
@@ -603,27 +777,32 @@ export default async function plugin(bb: BbPluginApi) {
 
     const reconciledObservations = reconcileAntigravityObservations(observations);
 
-    // Sort providers consistently by BB's catalog order, keeping Antigravity cleanly grouped.
+    // Sort providers by BB's catalog order, keeping local machine before remote servers within each provider.
     const catalogOrder = new Map(allProviders.map((p, idx) => [p.id, idx]));
+    const machineOrder = new Map(sortedMachines.map((m, idx) => [m.id, idx]));
     const getCatalogIndex = (providerId: string): number =>
       catalogOrder.get(providerId) ??
       (providerId === ANTIGRAVITY_PROVIDER_ID
         ? catalogOrder.get("acp-antigravity")
         : undefined) ??
       Number.MAX_SAFE_INTEGER;
+    const getMachineRank = (hostId: string | null): number =>
+      hostId !== null
+        ? (machineOrder.get(hostId) ?? Number.MAX_SAFE_INTEGER - 1)
+        : Number.MAX_SAFE_INTEGER;
+
     reconciledObservations.sort((a, b) => {
       const idxA = getCatalogIndex(a.providerId);
       const idxB = getCatalogIndex(b.providerId);
       if (idxA !== idxB) return idxA - idxB;
+      const mA = getMachineRank(a.hostId);
+      const mB = getMachineRank(b.hostId);
+      if (mA !== mB) return mA - mB;
       return a.providerName.localeCompare(b.providerName);
     });
 
     return {
-      machines: connectedHosts.map((h) => ({
-        id: h.id,
-        name: h.name,
-        status: h.status,
-      })),
+      machines: sortedMachines,
       observations: reconciledObservations,
     };
   }
@@ -728,8 +907,15 @@ export default async function plugin(bb: BbPluginApi) {
         readPreferences(),
         collectAllObservations(force),
       ]);
-      const effectiveMachineId = machineId ?? machines[0]?.id ?? null;
-      const effectiveShowAll = machineId ? false : prefs.showAllMachines;
+      const wantServerMetrics =
+        prefs.showCardServerLoad || prefs.showRailServerLoad;
+      const servers = wantServerMetrics
+        ? await collectLinuxServerMetrics(machines, force)
+        : [];
+      const validMachineId =
+        machineId && machines.some((m) => m.id === machineId) ? machineId : null;
+      const effectiveMachineId = validMachineId ?? machines[0]?.id ?? null;
+      const effectiveShowAll = validMachineId ? false : prefs.showAllMachines;
       const scoped = selectObservationsForScope(
         observations,
         effectiveMachineId,
@@ -741,15 +927,32 @@ export default async function plugin(bb: BbPluginApi) {
         preferences: prefs,
         allObservations: observations,
         visibleProviders,
+        servers,
+      };
+    },
+    async limits_machineMetrics({ force }) {
+      const [prefs, allHosts] = await Promise.all([
+        readPreferences(),
+        bb.sdk.hosts.list().then((list) => list.filter((h) => h.type !== "ephemeral")),
+      ]);
+      const connectedHosts = sortMachinesLocalFirst(
+        allHosts.filter((h) => h.status === "connected"),
+        localHostId,
+        localHostname,
+      );
+      const wantServerMetrics =
+        prefs.showCardServerLoad || prefs.showRailServerLoad;
+      const servers = wantServerMetrics
+        ? await collectLinuxServerMetrics(connectedHosts, force)
+        : [];
+      return {
+        machines: connectedHosts,
+        preferences: prefs,
+        servers,
       };
     },
     async limits_updatePreferences(patch) {
-      syncingFromWrite = true;
-      try {
-        return await writePreferences(patch);
-      } finally {
-        syncingFromWrite = false;
-      }
+      return writePreferences(patch);
     },
   });
 
@@ -826,16 +1029,30 @@ export default async function plugin(bb: BbPluginApi) {
         effectivePrefs,
       );
 
+      const allServers =
+        includeAll ||
+        effectivePrefs.showCardServerLoad ||
+        effectivePrefs.showRailServerLoad
+          ? await collectLinuxServerMetrics(machines, refresh)
+          : [];
+      const servers = targetMachineId
+        ? allServers.filter((s) => s.hostId === targetMachineId)
+        : allServers;
+
       if (json) {
         return {
           exitCode: 0,
           stdout: truncateOutput(
-            JSON.stringify({ machines, providers: visibleProviders }, null, 2),
+            JSON.stringify(
+              { machines, providers: visibleProviders, servers },
+              null,
+              2,
+            ),
           ),
         };
       }
 
-      if (visibleProviders.length === 0) {
+      if (visibleProviders.length === 0 && servers.length === 0) {
         return { exitCode: 0, stdout: "No visible provider limits." };
       }
 
@@ -855,6 +1072,25 @@ export default async function plugin(bb: BbPluginApi) {
           } else {
             lines.push(
               `    ! ${acc.observation.errorMessage ?? acc.observation.status}`,
+            );
+          }
+        }
+      }
+
+      if (servers.length > 0) {
+        lines.push("Linux servers");
+        for (const srv of servers) {
+          if (srv.status === "ok") {
+            const parts = [
+              `CPU ${srv.cpuPercent ?? 0}%`,
+              srv.ram ? `RAM ${srv.ram.usedPercent}%` : null,
+              srv.swap ? `Swap ${srv.swap.usedPercent}%` : null,
+              srv.disk ? `Disk ${srv.disk.usedPercent}%` : null,
+            ].filter(Boolean);
+            lines.push(`  ${srv.hostName}: ${parts.join(" · ")}`);
+          } else {
+            lines.push(
+              `  ${srv.hostName}: ! ${srv.errorMessage ?? "unavailable"}`,
             );
           }
         }

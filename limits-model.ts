@@ -59,8 +59,16 @@ export type AccountObservation = z.infer<typeof accountObservationSchema>;
 
 export const preferencesSchema = z.object({
   showAllMachines: z.boolean().default(true),
+  groupByMachine: z.boolean().default(true),
   includeMachineName: z.boolean().default(true),
   hideUnavailable: z.boolean().default(true),
+  showRailRings: z.boolean().default(true),
+  showRailServerLoad: z.boolean().default(true),
+  showRailServerDot: z.boolean().default(true),
+  showCardServerLoad: z.boolean().default(true),
+  railOrder: z.array(z.string()).default([]),
+  railBottomOffset: z.number().min(0).max(2000).default(0),
+  showServerMetrics: z.boolean().optional(),
   hiddenProviders: z.array(z.string()).default([]),
   hiddenWindows: z.array(z.string()).default([]),
   hiddenAccounts: z.array(z.string()).default([]),
@@ -70,12 +78,216 @@ export type LimitsPreferences = z.infer<typeof preferencesSchema>;
 
 export const DEFAULT_PREFERENCES: LimitsPreferences = {
   showAllMachines: true,
+  groupByMachine: true,
   includeMachineName: true,
   hideUnavailable: true,
+  showRailRings: true,
+  showRailServerLoad: true,
+  showRailServerDot: true,
+  showCardServerLoad: true,
+  railOrder: [],
+  railBottomOffset: 0,
   hiddenProviders: [],
   hiddenWindows: [],
   hiddenAccounts: [],
 };
+
+/**
+ * Apply a saved user order of rail entry IDs while preserving the default order
+ * for any newly discovered items not yet present in `savedOrder`.
+ */
+export function applyRailOrder<T extends { id: string }>(
+  items: readonly T[],
+  savedOrder: readonly string[],
+): T[] {
+  if (savedOrder.length === 0) return [...items];
+  const rank = new Map(savedOrder.map((id, idx) => [id, idx]));
+  return items
+    .map((item, idx) => ({ item, idx, order: rank.get(item.id) }))
+    .sort((a, b) => {
+      if (a.order !== undefined && b.order !== undefined) {
+        return a.order - b.order;
+      }
+      if (a.order !== undefined) return -1;
+      if (b.order !== undefined) return 1;
+      return a.idx - b.idx;
+    })
+    .map((entry) => entry.item);
+}
+
+/**
+ * Move `fromId` to the position of `toId` inside `ids`, returning a new array.
+ */
+export function reorderIds(
+  ids: readonly string[],
+  fromId: string,
+  toId: string,
+): string[] {
+  const fromIdx = ids.indexOf(fromId);
+  const toIdx = ids.indexOf(toId);
+  if (fromIdx === -1 || toIdx === -1 || fromIdx === toIdx) {
+    return [...ids];
+  }
+  const next = [...ids];
+  const [moved] = next.splice(fromIdx, 1);
+  next.splice(toIdx, 0, moved);
+  return next;
+}
+
+const SHORT_HORIZON_PRIORITY: Partial<Record<NormalizedWindow["kind"], number>> = {
+  "five-hour": 0,
+  daily: 1,
+};
+
+function pickHighestUsage(
+  windows: readonly NormalizedWindow[],
+): NormalizedWindow | null {
+  let best: NormalizedWindow | null = null;
+  for (const w of windows) {
+    if (!best || w.usedPercent > best.usedPercent) {
+      best = w;
+    }
+  }
+  return best;
+}
+
+/**
+ * Filter a subscription's visible windows down to its primary quota pool for
+ * compact indicators (rail rings, tab alert tones):
+ * 1. If the provider exposes model-agnostic windows (`model === null`), prefer
+ *    those over secondary per-model sub-quotas.
+ * 2. For Antigravity (or any set containing Gemini windows alongside 3P
+ *    Claude/GPT windows), prefer Gemini unless the user hid all Gemini lines.
+ * 3. Otherwise keep the first model group in display order so different model
+ *    pools are never mixed across left/right halves of one ring.
+ */
+export function selectPrimaryQuotaWindows(
+  windows: readonly NormalizedWindow[],
+  providerId?: string,
+): NormalizedWindow[] {
+  if (windows.length <= 1) return [...windows];
+
+  const general = windows.filter((w) => !w.model);
+  if (general.length > 0) return general;
+
+  const gemini = windows.filter(
+    (w) => w.model?.trim().toLowerCase() === "gemini",
+  );
+  if (
+    gemini.length > 0 &&
+    (!providerId || isAntigravityProviderId(providerId))
+  ) {
+    return gemini;
+  }
+
+  const firstModel = windows[0]?.model?.trim().toLowerCase();
+  if (!firstModel) return [...windows];
+  return windows.filter((w) => w.model?.trim().toLowerCase() === firstModel);
+}
+
+export type RailRingSpec =
+  | {
+      mode: "split";
+      left: NormalizedWindow;
+      right: NormalizedWindow;
+    }
+  | {
+      mode: "single";
+      window: NormalizedWindow;
+    };
+
+/**
+ * Select rail ring metrics for a subscription account:
+ * - Restricts to the primary quota pool (e.g. Gemini for Antigravity, never
+ *   mixing in 3P Claude/GPT unless Gemini itself was hidden).
+ * - When both a shorter horizon (5h/daily) and a weekly (7d) horizon exist,
+ *   returns "split" (left = shorter period, right = longer 7d period).
+ * - Otherwise returns "single" for a single full-circle indicator.
+ */
+export function selectRailRingSpec(
+  windows: readonly NormalizedWindow[],
+  providerId?: string,
+): RailRingSpec | null {
+  const pool = selectPrimaryQuotaWindows(windows, providerId);
+  if (pool.length === 0) return null;
+
+  let shortBest: NormalizedWindow | null = null;
+  let shortPriority = Number.MAX_SAFE_INTEGER;
+  const weeklyWindows: NormalizedWindow[] = [];
+  const customWindows: NormalizedWindow[] = [];
+
+  for (const w of pool) {
+    const shortPrio = SHORT_HORIZON_PRIORITY[w.kind];
+    if (shortPrio !== undefined) {
+      if (
+        shortPrio < shortPriority ||
+        (shortPrio === shortPriority &&
+          shortBest !== null &&
+          w.usedPercent > shortBest.usedPercent)
+      ) {
+        shortBest = w;
+        shortPriority = shortPrio;
+      }
+      continue;
+    }
+    if (w.kind === "weekly") {
+      weeklyWindows.push(w);
+    } else {
+      customWindows.push(w);
+    }
+  }
+
+  const longBest = pickHighestUsage(weeklyWindows);
+  if (shortBest && longBest) {
+    return {
+      mode: "split",
+      left: shortBest,
+      right: longBest,
+    };
+  }
+
+  const single = longBest ?? shortBest ?? pickHighestUsage(customWindows);
+  return single ? { mode: "single", window: single } : null;
+}
+
+export function selectJuniorQuotaWindow(
+  windows: readonly NormalizedWindow[],
+  providerId?: string,
+): NormalizedWindow | null {
+  const spec = selectRailRingSpec(windows, providerId);
+  if (!spec) return null;
+  return spec.mode === "split" ? spec.left : spec.window;
+}
+
+function polarPoint(cx: number, cy: number, r: number, angleDeg: number): {
+  x: number;
+  y: number;
+} {
+  const rad = (angleDeg * Math.PI) / 180;
+  return {
+    x: Number((cx + r * Math.cos(rad)).toFixed(3)),
+    y: Number((cy + r * Math.sin(rad)).toFixed(3)),
+  };
+}
+
+/**
+ * Build an SVG path `A` command from startDeg to endDeg in screen coords
+ * (0° = 3 o'clock, 90° = 6 o'clock, 180° = 9 o'clock, -90° = 12 o'clock).
+ */
+export function describeSvgArc(
+  cx: number,
+  cy: number,
+  r: number,
+  startDeg: number,
+  endDeg: number,
+  sweep: 0 | 1,
+): string {
+  const start = polarPoint(cx, cy, r, startDeg);
+  const end = polarPoint(cx, cy, r, endDeg);
+  const span = sweep === 1 ? endDeg - startDeg : startDeg - endDeg;
+  const largeArc = Math.abs(span) > 180 ? 1 : 0;
+  return `M ${start.x} ${start.y} A ${r} ${r} 0 ${largeArc} ${sweep} ${end.x} ${end.y}`;
+}
 
 export interface RawExternalWindow {
   kind?: "five-hour" | "daily" | "weekly" | "custom";

@@ -5,7 +5,7 @@ description: Check subscription usage quotas across Antigravity, Codex, OpenCode
 
 # Provider Limits CLI
 
-Use `bb provider-limits` to inspect active subscription quotas and reset countdowns across all connected BB hosts and discovered usage plugins.
+Use `bb provider-limits` to inspect active subscription quotas, reset countdowns, and Linux server load (CPU, RAM, Swap, Disk) across all connected BB hosts and discovered usage plugins.
 
 ## Commands
 
