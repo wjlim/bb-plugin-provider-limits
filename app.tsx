@@ -184,11 +184,11 @@ function ServerLoadBars({ srv }: { srv: ServerMetricsSummary }) {
   ];
 
   return (
-    <div className="grid grid-cols-4 gap-1.5">
+    <div className="grid grid-cols-4 gap-2.5">
       {metrics.map((m) => {
         const clamped = Math.max(0, Math.min(100, Math.round(m.percent)));
         return (
-          <div key={m.key} className="min-w-0 space-y-0.5">
+          <div key={m.key} className="min-w-0 space-y-1.5">
             <div className="flex items-baseline justify-between gap-1 text-[9px] leading-[12px]">
               <span className="text-muted-foreground">{m.label}</span>
               <span className="tabular-nums text-sidebar-foreground">
@@ -228,7 +228,7 @@ function ServerMetricsStrip({
       {servers.map((srv) => {
         const tooltip = formatServerTooltip(srv);
         return (
-          <div key={srv.hostId} title={tooltip} className="space-y-1">
+          <div key={srv.hostId} title={tooltip} className="space-y-2">
             <div className="flex items-center justify-between gap-2 text-[10px] leading-[14px]">
               <span className="flex min-w-0 items-center gap-1.5 font-medium text-sidebar-foreground">
                 <BbIcon name="Server" aria-hidden="true" className="size-3 shrink-0" />
@@ -979,7 +979,7 @@ function MachineGroupedCardBody({
                     ? formatServerTooltip(section.server)
                     : section.name
                 }
-                className="col-span-full space-y-1.5"
+                className="col-span-full space-y-2 pb-0.5"
               >
                 <div className="flex items-center justify-between gap-2 text-[10px] leading-[14px]">
                   <span className="flex min-w-0 items-center gap-1.5 font-semibold text-sidebar-foreground">
@@ -1018,7 +1018,7 @@ function MachineGroupedCardBody({
                   itemIdx > 0
                     ? "border-t border-sidebar-border/50 pt-2"
                     : section.server
-                      ? "pt-1"
+                      ? "pt-1.5"
                       : undefined
                 }
               />

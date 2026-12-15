@@ -1,6 +1,6 @@
 {
   "name": "bb-plugin-provider-limits",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "license": "MIT",
   "type": "module",
   "description": "Monitor AI subscription quotas across connected BB machines with left-rail rings and Linux server load.",
