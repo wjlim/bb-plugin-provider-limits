@@ -33,6 +33,7 @@ const RAIL_QUOTA_REFRESH_MS = 60_000;
 const SYSTEM_METRICS_REFRESH_MS = 15_000;
 const MACHINE_STORAGE_KEY = "bb.provider-limits.selected-machine.v1";
 const OPEN_MACHINE_EVENT = "bb:provider-limits:select-machine";
+const QUOTAS_REFRESHED_EVENT = "bb:provider-limits:quotas-refreshed";
 
 interface SnapshotData {
   machines: Array<{ id: string; name: string; status: string; isLocal?: boolean }>;
@@ -495,6 +496,9 @@ function SidebarLimitsCard({ dismiss }: { dismiss(): void }) {
           machineId: effectiveMachineId,
           force: opts.force ?? false,
         });
+        if (opts.force) {
+          window.dispatchEvent(new Event(QUOTAS_REFRESHED_EVENT));
+        }
         if (!mountedRef.current) return;
         hasSnapshotRef.current = true;
         showCardServersRef.current = next.preferences.showCardServerLoad;
@@ -1733,6 +1737,7 @@ function RailIndicatorsOverlay({
   );
   const [draggingModule, setDraggingModule] = React.useState(false);
   const mountedRef = React.useRef(true);
+  const quotaRequestRef = React.useRef(0);
   const pollStateRef = React.useRef({ rings: true, servers: true });
   const suppressClickIdRef = React.useRef<string | null>(null);
 
@@ -1795,12 +1800,13 @@ function RailIndicatorsOverlay({
   }, []);
 
   const refreshQuotas = React.useCallback(async () => {
+    const request = ++quotaRequestRef.current;
     try {
       const next = await rpc.call("limits_snapshot", {
         machineId: null,
         force: false,
       });
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || request !== quotaRequestRef.current) return;
       pollStateRef.current = {
         rings: next.preferences.showRailRings,
         servers: next.preferences.showRailServerLoad,
@@ -1867,10 +1873,13 @@ function RailIndicatorsOverlay({
       }
     };
     window.addEventListener("focus", onFocus);
+    const onQuotasRefreshed = () => void refreshQuotas();
+    window.addEventListener(QUOTAS_REFRESHED_EVENT, onQuotasRefreshed);
     return () => {
       window.clearInterval(quotaTimer);
       window.clearInterval(metricsTimer);
       window.removeEventListener("focus", onFocus);
+      window.removeEventListener(QUOTAS_REFRESHED_EVENT, onQuotasRefreshed);
     };
   }, [refreshMetrics, refreshQuotas]);
 
