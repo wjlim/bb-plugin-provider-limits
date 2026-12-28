@@ -1949,7 +1949,11 @@ function RailIndicatorsOverlay({
         })
       : rawRingItems;
 
-  const visibleServers = showServers ? servers : [];
+  // Rail squares are for Linux servers only: idle desktops draw near-empty
+  // bars there. Every machine still appears in the card.
+  const visibleServers = showServers
+    ? servers.filter((srv) => srv.platform === "linux")
+    : [];
 
   type RailEntry =
     | { id: string; kind: "server"; srv: ServerMetricsSummary }
