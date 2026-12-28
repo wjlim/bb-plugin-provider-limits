@@ -419,7 +419,7 @@ export default async function plugin(bb: BbPluginApi) {
             message:
               cause instanceof Error
                 ? cause.message
-                : "Could not read Linux system metrics.",
+                : "Could not read system metrics.",
             observedAt: Date.now(),
           },
           loadedAt: Date.now(),
@@ -435,7 +435,7 @@ export default async function plugin(bb: BbPluginApi) {
     return promise;
   }
 
-  async function collectLinuxServerMetrics(
+  async function collectServerMetrics(
     connectedHosts: readonly { id: string; name: string; status: string }[],
     force: boolean,
   ): Promise<ServerMetricsSummary[]> {
@@ -446,7 +446,7 @@ export default async function plugin(bb: BbPluginApi) {
 
     const servers: ServerMetricsSummary[] = [];
     for (const { host, metrics } of entries) {
-      if (metrics.status === "unsupported" || metrics.platform !== "linux") {
+      if (metrics.status === "unsupported") {
         continue;
       }
       if (metrics.status === "ok") {
@@ -456,7 +456,7 @@ export default async function plugin(bb: BbPluginApi) {
           platform: metrics.platform,
           status: "ok",
           cpuPercent: metrics.cpuPercent,
-          loadAvg1m: metrics.loadAvg1m,
+          loadAvg1m: metrics.platform === "win32" ? null : metrics.loadAvg1m,
           ram: metrics.ram,
           swap: metrics.swap,
           disk: metrics.disk,
@@ -910,7 +910,7 @@ export default async function plugin(bb: BbPluginApi) {
       const wantServerMetrics =
         prefs.showCardServerLoad || prefs.showRailServerLoad;
       const servers = wantServerMetrics
-        ? await collectLinuxServerMetrics(machines, force)
+        ? await collectServerMetrics(machines, force)
         : [];
       const validMachineId =
         machineId && machines.some((m) => m.id === machineId) ? machineId : null;
@@ -943,7 +943,7 @@ export default async function plugin(bb: BbPluginApi) {
       const wantServerMetrics =
         prefs.showCardServerLoad || prefs.showRailServerLoad;
       const servers = wantServerMetrics
-        ? await collectLinuxServerMetrics(connectedHosts, force)
+        ? await collectServerMetrics(connectedHosts, force)
         : [];
       return {
         machines: connectedHosts,
@@ -1033,7 +1033,7 @@ export default async function plugin(bb: BbPluginApi) {
         includeAll ||
         effectivePrefs.showCardServerLoad ||
         effectivePrefs.showRailServerLoad
-          ? await collectLinuxServerMetrics(machines, refresh)
+          ? await collectServerMetrics(machines, refresh)
           : [];
       const servers = targetMachineId
         ? allServers.filter((s) => s.hostId === targetMachineId)
@@ -1078,7 +1078,7 @@ export default async function plugin(bb: BbPluginApi) {
       }
 
       if (servers.length > 0) {
-        lines.push("Linux servers");
+        lines.push("Machines");
         for (const srv of servers) {
           if (srv.status === "ok") {
             const parts = [

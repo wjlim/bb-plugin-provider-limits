@@ -103,6 +103,6 @@ export const usageHostContract = defineRpcContract({
     output: hostSystemMetricsSchema,
     experimental_retryable: true,
     experimental_description:
-      "Read CPU, RAM, swap, and root disk utilization from a Linux host.",
+      "Read CPU, RAM, swap, and system disk utilization from a Linux, Windows, or macOS host.",
   },
 });

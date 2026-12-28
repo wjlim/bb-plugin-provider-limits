@@ -5,7 +5,7 @@ import {
   hostUsageStateSchema,
   usageHostContract,
 } from "./contract.js";
-import { readLinuxSystemMetrics } from "./system-metrics.js";
+import { readSystemMetrics } from "./system-metrics.js";
 
 export default experimental_defineHostEntry({
   contract: usageHostContract,
@@ -15,7 +15,7 @@ export default experimental_defineHostEntry({
       return hostUsageStateSchema.parse(state);
     },
     async "system.readMetrics"() {
-      const metrics = await readLinuxSystemMetrics();
+      const metrics = await readSystemMetrics();
       return hostSystemMetricsSchema.parse(metrics);
     },
   },

@@ -29,7 +29,9 @@ import {
   parseLoadAvg1m,
   parseProcMeminfo,
   parseProcStatCpu,
-  readLinuxSystemMetrics,
+  readSystemMetrics,
+  parseVmStatUsedBytes,
+  parseSwapUsage,
   resetCpuSampleCacheForTest,
 } from "../system-metrics.ts";
 
@@ -556,15 +558,43 @@ test("Linux system metrics parsers and readLinuxSystemMetrics handle /proc, stat
   });
   assert.equal(disk?.usedPercent, 42);
 
-  const winResult = await readLinuxSystemMetrics({
-    platform: "win32",
+  const otherResult = await readSystemMetrics({
+    platform: "freebsd",
     hostname: "Beast",
   });
-  assert.equal(winResult.status, "unsupported");
+  assert.equal(otherResult.status, "unsupported");
+
+  resetCpuSampleCacheForTest();
+  let winTicks = 0;
+  const winResult = await readSystemMetrics({
+    platform: "win32",
+    hostname: "Beast",
+    systemDrive: "C:",
+    sleep: async () => {},
+    readCpuTicks: () =>
+      ++winTicks === 1 ? { idle: 800, total: 1000 } : { idle: 1500, total: 2000 },
+    readMemory: () => ({ totalBytes: 1000, freeBytes: 250 }),
+    readStatFs: async () => ({ bsize: 1, blocks: 100, bfree: 50, bavail: 50 }),
+  });
+  if (winResult.status !== "ok") throw new Error("expected ok");
+  assert.equal(winResult.cpuPercent, 30);
+  assert.equal(winResult.ram.usedPercent, 75);
+  assert.equal(winResult.swap, null);
+  assert.equal(winResult.disk?.mount, "C:\\");
+  assert.equal(winResult.disk?.usedPercent, 50);
+
+  const vmStat =
+    "Mach Virtual Memory Statistics: (page size of 16384 bytes)\nPages active:   10.\nPages wired down:   5.\nPages occupied by compressor:   5.\n";
+  assert.equal(parseVmStatUsedBytes(vmStat), 20 * 16384);
+  assert.equal(
+    parseSwapUsage("total = 2048.00M  used = 1024.00M  free = 1024.00M")?.usedPercent,
+    50,
+  );
+  assert.equal(parseSwapUsage("total = 0.00M  used = 0.00M  free = 0.00M"), null);
 
   resetCpuSampleCacheForTest();
   let statCalls = 0;
-  const linuxResult = await readLinuxSystemMetrics({
+  const linuxResult = await readSystemMetrics({
     platform: "linux",
     hostname: "vmi2771771",
     now: () => 1_797_271_429_000,

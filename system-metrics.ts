@@ -1,5 +1,6 @@
+import { execFile } from "node:child_process";
 import { readFile, statfs } from "node:fs/promises";
-import { hostname } from "node:os";
+import { cpus, freemem, hostname, loadavg, totalmem } from "node:os";
 import type { DiskMetric, HostSystemMetrics, MemoryMetric } from "./contract.js";
 
 export interface ProcCpuTicks {
@@ -16,6 +17,12 @@ export interface SystemMetricsDeps {
   ) => Promise<{ bsize: number; blocks: number; bfree: number; bavail: number }>;
   sleep?: (ms: number) => Promise<void>;
   now?: () => number;
+  /** Windows/macOS sources; injectable for tests. */
+  readCpuTicks?: () => ProcCpuTicks | null;
+  readMemory?: () => { totalBytes: number; freeBytes: number };
+  runCommand?: (file: string, args: string[]) => Promise<string>;
+  readLoadAvg?: () => number;
+  systemDrive?: string;
 }
 
 let prevCpuTicks: ProcCpuTicks | null = null;
@@ -149,12 +156,16 @@ const defaultSleep = (ms: number) =>
     setTimeout(resolve, ms);
   });
 
-export async function readLinuxSystemMetrics(
+export async function readSystemMetrics(
   deps: SystemMetricsDeps = {},
 ): Promise<HostSystemMetrics> {
   const platform = deps.platform ?? process.platform;
   const hostLabel = deps.hostname ?? hostname();
   const observedAt = (deps.now ?? Date.now)();
+
+  if (platform === "win32" || platform === "darwin") {
+    return readPortableSystemMetrics(platform, hostLabel, observedAt, deps);
+  }
 
   if (platform !== "linux") {
     return {
@@ -231,6 +242,141 @@ export async function readLinuxSystemMetrics(
         cause instanceof Error
           ? cause.message
           : "Failed to read Linux system metrics.",
+      observedAt,
+    };
+  }
+}
+
+function readOsCpuTicks(): ProcCpuTicks | null {
+  let idle = 0;
+  let total = 0;
+  for (const cpu of cpus()) {
+    const { user, nice, sys, irq } = cpu.times;
+    idle += cpu.times.idle;
+    total += user + nice + sys + irq + cpu.times.idle;
+  }
+  return total > 0 ? { idle, total } : null;
+}
+
+const defaultRunCommand = (file: string, args: string[]) =>
+  new Promise<string>((resolve, reject) => {
+    execFile(file, args, { timeout: 3000 }, (error, stdout) => {
+      if (error) reject(error);
+      else resolve(String(stdout));
+    });
+  });
+
+function memoryMetric(usedBytes: number, totalBytes: number): MemoryMetric | null {
+  if (!Number.isFinite(totalBytes) || totalBytes <= 0) return null;
+  const used = Math.max(0, Math.min(totalBytes, usedBytes));
+  return {
+    usedBytes: used,
+    totalBytes,
+    usedPercent: Math.round((used / totalBytes) * 100),
+  };
+}
+
+/** Bytes in use (active + wired + compressed) from macOS `vm_stat` output. */
+export function parseVmStatUsedBytes(content: string): number | null {
+  const pageSize = Number(/page size of (\d+) bytes/u.exec(content)?.[1]);
+  const pages = (label: string) =>
+    Number(new RegExp(`^${label}:\\s+(\\d+)`, "mu").exec(content)?.[1]);
+  const total =
+    pages("Pages active") +
+    pages("Pages wired down") +
+    pages("Pages occupied by compressor");
+  return Number.isFinite(pageSize * total) ? pageSize * total : null;
+}
+
+/** Parses `sysctl -n vm.swapusage`; null when swap is unused or unreadable. */
+export function parseSwapUsage(content: string): MemoryMetric | null {
+  const units: Record<string, number> = { K: 1024, M: 1024 ** 2, G: 1024 ** 3 };
+  const bytes = (key: string) => {
+    const match = new RegExp(`${key} = ([0-9.]+)([KMG])`, "u").exec(content);
+    return match ? Number(match[1]) * units[match[2]!]! : Number.NaN;
+  };
+  const used = bytes("used");
+  return Number.isFinite(used) ? memoryMetric(Math.round(used), bytes("total")) : null;
+}
+
+/** Windows and macOS metrics from node:os (plus vm_stat/sysctl on macOS). */
+async function readPortableSystemMetrics(
+  platform: "win32" | "darwin",
+  hostLabel: string,
+  observedAt: number,
+  deps: SystemMetricsDeps,
+): Promise<HostSystemMetrics> {
+  const readTicks = deps.readCpuTicks ?? readOsCpuTicks;
+  const sleep = deps.sleep ?? defaultSleep;
+  const run = deps.runCommand ?? defaultRunCommand;
+  const readFs = deps.readStatFs ?? ((path: string) => statfs(path));
+  try {
+    let ticks = readTicks();
+    let cpuPercent: number | null = null;
+    if (ticks && prevCpuTicks) {
+      cpuPercent = computeCpuPercentFromTicks(prevCpuTicks, ticks);
+    }
+    if (cpuPercent === null && ticks) {
+      await sleep(150);
+      const next = readTicks();
+      if (next) {
+        cpuPercent = computeCpuPercentFromTicks(ticks, next);
+        ticks = next;
+      }
+    }
+    if (ticks) prevCpuTicks = ticks;
+    if (cpuPercent !== null) prevCpuPercent = cpuPercent;
+
+    const memory = (
+      deps.readMemory ?? (() => ({ totalBytes: totalmem(), freeBytes: freemem() }))
+    )();
+    let usedBytes = memory.totalBytes - memory.freeBytes;
+    let swap: MemoryMetric | null = null;
+    if (platform === "darwin") {
+      // freemem() counts reclaimable file cache as used on macOS.
+      const [vmStat, swapUsage] = await Promise.all([
+        run("/usr/bin/vm_stat", []).catch(() => ""),
+        run("/usr/sbin/sysctl", ["-n", "vm.swapusage"]).catch(() => ""),
+      ]);
+      usedBytes = parseVmStatUsedBytes(vmStat) ?? usedBytes;
+      swap = parseSwapUsage(swapUsage);
+    }
+    const ram = memoryMetric(usedBytes, memory.totalBytes);
+    if (!ram) {
+      return {
+        status: "error",
+        platform,
+        hostname: hostLabel,
+        message: "Could not read memory totals.",
+        observedAt,
+      };
+    }
+
+    const mount =
+      platform === "win32"
+        ? `${deps.systemDrive ?? process.env.SystemDrive ?? "C:"}\\`
+        : "/";
+    const fs = await readFs(mount).catch(() => null);
+    const load = (deps.readLoadAvg ?? (() => loadavg()[0] ?? 0))();
+    return {
+      status: "ok",
+      platform,
+      hostname: hostLabel,
+      cpuPercent: cpuPercent ?? prevCpuPercent ?? 0,
+      // Windows has no load average; node reports 0.
+      loadAvg1m: platform === "win32" ? 0 : Math.round(load * 100) / 100,
+      ram,
+      swap,
+      disk: fs ? computeDiskMetricFromStatfs(mount, fs) : null,
+      observedAt,
+    };
+  } catch (cause) {
+    return {
+      status: "error",
+      platform,
+      hostname: hostLabel,
+      message:
+        cause instanceof Error ? cause.message : "Failed to read system metrics.",
       observedAt,
     };
   }

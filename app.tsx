@@ -141,12 +141,18 @@ function formatGiB(bytes: number): string {
   return `${gib.toFixed(1)}G`;
 }
 
+function platformLabel(platform: string): string {
+  if (platform === "win32") return "Windows";
+  if (platform === "darwin") return "macOS";
+  return platform === "linux" ? "Linux" : "unknown OS";
+}
+
 function formatServerTooltip(srv: ServerMetricsSummary): string {
   if (srv.status !== "ok") {
-    return `${srv.hostName} (Linux)\n${srv.errorMessage ?? "Metrics unavailable"}`;
+    return `${srv.hostName} (${platformLabel(srv.platform)})\n${srv.errorMessage ?? "Metrics unavailable"}`;
   }
   const loadPart = srv.loadAvg1m !== null ? ` · load ${srv.loadAvg1m.toFixed(2)}` : "";
-  const header = `${srv.hostName} (Linux${loadPart})`;
+  const header = `${srv.hostName} (${platformLabel(srv.platform)}${loadPart})`;
   const line1 = [
     `CPU ${srv.cpuPercent ?? 0}%`,
     srv.ram
@@ -158,7 +164,7 @@ function formatServerTooltip(srv: ServerMetricsSummary): string {
   const line2 = [
     srv.swap
       ? `Swap ${srv.swap.usedPercent}% (${formatGiB(srv.swap.usedBytes)}/${formatGiB(srv.swap.totalBytes)})`
-      : "Swap off",
+      : srv.platform === "win32" ? null : "Swap off",
     srv.disk
       ? `Disk ${srv.disk.usedPercent}% (${formatGiB(srv.disk.usedBytes)}/${formatGiB(srv.disk.totalBytes)})`
       : null,
@@ -193,7 +199,7 @@ function ServerLoadBars({ srv }: { srv: ServerMetricsSummary }) {
             <div className="flex items-baseline justify-between gap-1 text-[9px] leading-[12px]">
               <span className="text-muted-foreground">{m.label}</span>
               <span className="tabular-nums text-sidebar-foreground">
-                {m.off ? "off" : `${clamped}%`}
+                {m.off ? (m.key === "swap" && srv.platform === "win32" ? "n/a" : "off") : `${clamped}%`}
               </span>
             </div>
             <div
@@ -1282,8 +1288,8 @@ function SettingsPanel() {
             onCheckedChange={(value) => void updatePrefs({ hideUnavailable: value })}
           />
           <SettingRow
-            title="Linux server load in card"
-            description="Show CPU, RAM, Swap, Disk bars and 1m load average for Linux servers."
+            title="Machine load in card"
+            description="Show CPU, RAM, Swap, Disk bars and 1m load average for every connected machine."
             checked={prefs.showCardServerLoad}
             onCheckedChange={(value) =>
               void updatePrefs({ showCardServerLoad: value })
@@ -1314,7 +1320,7 @@ function SettingsPanel() {
             }
           />
           <SettingRow
-            title="Linux server load square"
+            title="Machine load square"
             description="Compact 4-bar indicator (CPU, RAM, Swap, Disk) above Settings."
             checked={prefs.showRailServerLoad}
             onCheckedChange={(value) =>
